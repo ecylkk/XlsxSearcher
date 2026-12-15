@@ -1,6 +1,7 @@
 """搜索器 - 提供搜索接口"""
 from typing import List, Dict
 from core.indexer import IndexManager
+from core.keywords import split_keywords
 
 class Searcher:
     def __init__(self, index_manager: IndexManager):
@@ -43,13 +44,20 @@ class Searcher:
         @param cell_keyword: 单元格内容关键字
         @param match_mode: 匹配模式 exact / prefix / fuzzy
         @param sort_mode: 排序方式
-        @param name_keyword: 合并后的文件名/子表名关键字，任一匹配即可
+        @param name_keyword: 合并后的文件名/子表名输入，可用逗号、顿号、分号或空格
+            分隔多个关键字，任一命中即可
         @return: 搜索结果列表
         """
-        if name_keyword:
+        name_keywords = split_keywords(name_keyword)
+        if name_keywords:
+            alias_sheet_keywords = []
+            for keyword in name_keywords:
+                alias_sheet_keywords.extend(
+                    self._resolve_sheet_keywords(keyword, match_mode)
+                )
             return self.index_manager.search(
-                name_keyword=name_keyword,
-                alias_sheet_keywords=self._resolve_sheet_keywords(name_keyword, match_mode),
+                name_keywords=name_keywords,
+                alias_sheet_keywords=alias_sheet_keywords,
                 cell_keyword=cell_keyword,
                 match_mode=match_mode,
                 sort_mode=sort_mode,

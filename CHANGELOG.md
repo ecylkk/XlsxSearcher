@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.5.2] - 2026-12-15
+
+### Added
+- **多文件名/子表名搜索**：文件名与子表名输入框现在支持一次输入多个名称，用英文逗号、中文逗号、顿号、分号或空格分隔（如 `年报, 预算表`），任一命中即列出。名称本身含空格或分隔符时可用英文/中文引号包住（如 `"2024 年度报表"`）；匹配模式（模糊/前缀/精确）、英文别名映射与单元格内容条件对每个关键字分别生效（名称之间 OR，与单元格条件 AND）
+
+### Changed
+- `Searcher.search` / `IndexManager.search` 新增 `name_keywords` 列表参数；旧的 `name_keyword` 单串调用行为保持不变（自动按分隔符拆分）
+
 ## [1.5.0] - 2026-09-22
 
 ### Added

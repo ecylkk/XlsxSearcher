@@ -413,6 +413,22 @@ class IndexManager:
         clause, value = self._build_match_clause('s.cell_text', keyword, normalized_mode)
         return clause, [value]
 
+    def _build_filename_condition(self, keywords: List[str], match_mode: str) -> Tuple[str, List[str]]:
+        """构造 filename 命中条件（支持多关键字 OR，任一文件名命中即可）。"""
+        clauses = []
+        params = []
+        seen_lower = set()
+        for kw in keywords:
+            normalized = (kw or '').strip()
+            dedupe_key = normalized.lower()
+            if not normalized or dedupe_key in seen_lower:
+                continue
+            seen_lower.add(dedupe_key)
+            clause, val = self._build_match_clause('f.filename', normalized, match_mode)
+            clauses.append(clause)
+            params.append(val)
+        return '(' + ' OR '.join(clauses) + ')', params
+
     def _build_sheet_name_condition(self, keywords: List[str], match_mode: str) -> Tuple[str, List[str]]:
         """构造 sheet_name 命中条件（支持多关键字 OR）。
 
@@ -531,6 +547,7 @@ class IndexManager:
         match_mode: str = 'fuzzy',
         sort_mode: str = 'filename_asc',
         name_keyword: str = None,
+        name_keywords: List[str] = None,
         alias_sheet_keywords: List[str] = None,
     ) -> List[Dict]:
         conn = self._conn()
@@ -544,24 +561,30 @@ class IndexManager:
         conditions = []
         params = []
 
-        if name_keyword:
-            # 文件名与子表名共用一个输入框：两者任一匹配即可。
-            filename_clause, filename_value = self._build_match_clause(
-                'f.filename', name_keyword, match_mode
+        if name_keywords is None and name_keyword:
+            name_keywords = [name_keyword]
+        if name_keywords is not None:
+            name_keywords = [kw.strip() for kw in name_keywords if kw and kw.strip()]
+
+        if name_keywords:
+            # 文件名与子表名共用一个输入框：多个关键字之间、文件名与子表名之间
+            # 都是「任一命中」(OR)。
+            filename_cond, filename_params = self._build_filename_condition(
+                name_keywords, match_mode
             )
-            name_sheets = [name_keyword]
+            name_sheets = list(name_keywords)
             name_sheets.extend(alias_sheet_keywords or [])
             sheet_cond, sheet_params = self._build_sheet_name_condition(name_sheets, match_mode)
-            conditions.append(f'({filename_clause} OR {sheet_cond})')
-            params.append(filename_value)
+            conditions.append(f'({filename_cond} OR {sheet_cond})')
+            params.extend(filename_params)
             params.extend(sheet_params)
 
-        if filename_keyword and not name_keyword:
+        if filename_keyword and not name_keywords:
             clause, value = self._build_match_clause('f.filename', filename_keyword, match_mode)
             conditions.append(clause)
             params.append(value)
 
-        if sheet_keywords and not name_keyword:
+        if sheet_keywords and not name_keywords:
             deduped = []
             seen = set()
             for kw in sheet_keywords:
@@ -636,13 +659,21 @@ class IndexManager:
         match_mode: str = 'fuzzy',
         sort_mode: str = 'filename_asc',
         name_keyword: str = None,
+        name_keywords: List[str] = None,
         alias_sheet_keywords: List[str] = None,
     ) -> List[Dict]:
         """综合搜索
 
         name_keyword 是合并后的「文件名 / 子表名」输入：文件名或子表名任一匹配即可。
+        name_keywords 是已拆分好的多关键字列表（兼容 name_keyword 单串调用）。
         """
-        if not name_keyword and not sheet_keywords and not filename_keyword and not cell_keyword:
+        if (
+            not name_keyword
+            and not name_keywords
+            and not sheet_keywords
+            and not filename_keyword
+            and not cell_keyword
+        ):
             return []
         return self._fetch_grouped_results(
             sheet_keywords=sheet_keywords,
@@ -651,6 +682,7 @@ class IndexManager:
             match_mode=match_mode,
             sort_mode=sort_mode,
             name_keyword=name_keyword,
+            name_keywords=name_keywords,
             alias_sheet_keywords=alias_sheet_keywords,
         )
 

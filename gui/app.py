@@ -1501,10 +1501,14 @@ class XlsxSearcherApp(QMainWindow):
         field_row = QHBoxLayout()
         field_row.setSpacing(12)
 
-        self.name_entry = self._make_search_entry("文件名、子表名或英文配置名")
+        self.name_entry = self._make_search_entry("文件名、子表名或英文配置名（多个用逗号/空格分隔）")
+        self.name_entry.setToolTip(
+            "可一次搜索多个名称：用逗号、顿号、分号或空格分隔，任一命中即可。\n"
+            "名称本身含空格时用引号包住，例如 \"2024 年报\""
+        )
         self.name_entry.textChanged.connect(self._schedule_search)
         self.name_entry.returnPressed.connect(self._on_search_committed)
-        self.name_entry.setAccessibleName("文件名或子表名")
+        self.name_entry.setAccessibleName("文件名或子表名（支持多个）")
         field_row.addWidget(self._field_container("文件名 / 子表名", self.name_entry), 1)
 
         self.cell_entry = self._make_search_entry("单元格内容（需先深度索引）")

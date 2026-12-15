@@ -6,7 +6,7 @@ Excel Config Table Search Tool — Quickly locate sheets and cell data in xlsx/x
 
 ## Features
 
-- 🔍 **File / Sheet Search**: One input matches either the file name or sheet name, with fuzzy, prefix, and exact modes
+- 🔍 **File / Sheet Search**: One input matches either the file name or sheet name, with fuzzy, prefix, and exact modes; enter several names at once (comma, enumeration comma, semicolon or space separated) and any match is listed
 - 🧬 **Cell Search**: Search by actual cell content — quickly find "which table contains this value"
 - 🎯 **Hit Navigation**: Auto-jump to the first hit after cell search, with hit coordinate display
 - 👁️ **Sheet Preview**: Preview sheet content instantly upon selection, no need to open Excel
@@ -146,7 +146,7 @@ Application config `app.yml` is located at the project root. You can customize v
 # XlsxSearcher application configuration
 app:
   name: XlsxSearcher
-  version: "1.5.0"          # App version, update here before release
+  version: "1.5.2"          # App version, update here before release
   icon: icons/app_icon.png   # Runtime window icon
   data_dir: ~/.local/XlsxSearcher  # Database and log directory
 ```
