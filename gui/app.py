@@ -18,15 +18,17 @@ from PyQt5.QtWidgets import (
     QSplitter, QTableWidget, QTableWidgetItem, QHeaderView, QAction,
     QSystemTrayIcon, QMenu, QFrame, QToolButton, QStackedWidget,
     QSizePolicy, QStyle, QActionGroup, QAbstractItemView, QListView,
-    QStyledItemDelegate, QStyleOptionViewItem, QDialog
+    QStyledItemDelegate, QStyleOptionViewItem, QDialog, QListWidget,
+    QListWidgetItem
 )
 from PyQt5.QtCore import (
     Qt, QThread, pyqtSignal, QSettings, QTimer, QEvent,
-    QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, QLockFile
+    QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, QLockFile,
+    QSize
 )
 from PyQt5.QtGui import (
     QBrush, QColor, QIcon, QFont, QFontDatabase, QKeySequence, QPalette,
-    QPainter, QPainterPath, QPen
+    QPainter, QPainterPath, QPen, QCursor
 )
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 
@@ -50,6 +52,7 @@ except Exception:
 
 _cfg_app = _CONFIG.get('app', {})
 VERSION = _cfg_app.get('version', '0.0.0')
+EDITION = _cfg_app.get('edition', '永久版')
 DATA_DIR = os.path.normpath(os.path.expanduser(_cfg_app.get('data_dir', '~/.local/XlsxSearcher')))
 ICON_REL = _cfg_app.get('icon', 'icons/app_icon.png')
 
@@ -530,6 +533,37 @@ QMessageBox {
     background: $card;
 }
 QMessageBox QLabel {
+    color: $text;
+}
+QWidget#trayPopup {
+    background: transparent;
+}
+QFrame#trayCard {
+    background: $card;
+    border: 1px solid $border_strong;
+    border-radius: 12px;
+}
+QLabel#trayHint {
+    color: $muted;
+    font-size: 11px;
+}
+QListWidget#quickResultList {
+    background: $card;
+    border: 1px solid $border;
+    border-radius: 8px;
+    outline: none;
+    padding: 2px;
+}
+QListWidget#quickResultList::item {
+    padding: 5px 8px;
+    border-radius: 6px;
+    color: $text;
+}
+QListWidget#quickResultList::item:hover {
+    background: $row_hover;
+}
+QListWidget#quickResultList::item:selected {
+    background: $selected;
     color: $text;
 }
 """)
@@ -1260,6 +1294,356 @@ class VcsUpdateWorker(QThread):
             self.error.emit(str(e))
 
 
+
+class TraySearchPopup(QWidget):
+    """右下角托盘快速搜索浮窗。
+
+    托盘图标单击 / 右键菜单“快速搜索”时弹出，定位在屏幕可用区域右下角
+    （Windows 为任务栏右下角托盘上方）。支持多个文件名/子表名关键字、
+    单元格内容、匹配模式切换，以及多选结果后批量打开。
+    """
+
+    show_main_requested = pyqtSignal(str, str)
+
+    _MATCH_MODES = [
+        ('fuzzy', '模糊匹配'),
+        ('prefix', '前缀匹配'),
+        ('exact', '精确匹配'),
+    ]
+    _MAX_DISPLAY = 200
+
+    def __init__(self, searcher, index_manager, settings):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint
+                         | Qt.WindowStaysOnTopHint | Qt.NoDropShadowWindowHint)
+        self.searcher = searcher
+        self.index_manager = index_manager
+        self.settings = settings
+        self._worker = None
+        self._results = []
+        self._open_after_search = False
+
+        match_mode = settings.value('search/quick_match_mode', 'fuzzy')
+        if match_mode not in [m for m, _ in self._MATCH_MODES]:
+            match_mode = 'fuzzy'
+        self._match_mode = match_mode
+
+        self.setObjectName('trayPopup')
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setWindowTitle('XlsxSearcher 快速搜索')
+
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(180)
+        self._timer.timeout.connect(self._search)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        card = QFrame()
+        card.setObjectName('trayCard')
+        outer.addWidget(card)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(8)
+
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        title = QLabel('快速搜索')
+        title.setObjectName('sectionTitle')
+        header.addWidget(title)
+        edition_label = QLabel(EDITION)
+        edition_label.setObjectName('muted')
+        header.addWidget(edition_label)
+        header.addStretch(1)
+        self.match_btn = QToolButton()
+        self.match_btn.setObjectName('moreButton')
+        self.match_btn.setToolTip('切换匹配方式')
+        self.match_btn.clicked.connect(self._cycle_match_mode)
+        header.addWidget(self.match_btn)
+        layout.addLayout(header)
+
+        self.name_entry = QLineEdit()
+        self.name_entry.setPlaceholderText('文件名 / 子表名（多个用逗号、顿号、分号或空格分隔）')
+        self.name_entry.setClearButtonEnabled(True)
+        self.name_entry.setMinimumHeight(32)
+        self.name_entry.setToolTip(
+            '可一次搜索多个名称：用逗号、顿号、分号或空格分隔，任一命中即可。\n'
+            '名称本身含空格时用引号包住，例如 "2024 年报"'
+        )
+        layout.addWidget(self.name_entry)
+
+        self.cell_entry = QLineEdit()
+        self.cell_entry.setPlaceholderText('单元格内容（可选，需先深度索引）')
+        self.cell_entry.setClearButtonEnabled(True)
+        self.cell_entry.setMinimumHeight(32)
+        layout.addWidget(self.cell_entry)
+
+        self.result_list = QListWidget()
+        self.result_list.setObjectName('quickResultList')
+        self.result_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.result_list.setUniformItemSizes(True)
+        self.result_list.setAlternatingRowColors(False)
+        layout.addWidget(self.result_list, 1)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(6)
+        self.status_label = QLabel('输入关键词开始搜索（支持多个名称）')
+        self.status_label.setObjectName('trayHint')
+        self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        footer.addWidget(self.status_label, 1)
+        hint = QLabel('Enter 打开 · Esc 关闭')
+        hint.setObjectName('trayHint')
+        footer.addWidget(hint)
+        self.btn_main = QPushButton('主窗口')
+        self.btn_main.setObjectName('linkButton')
+        self.btn_main.setToolTip('在主窗口中打开当前搜索条件')
+        self.btn_main.clicked.connect(self._open_in_main)
+        footer.addWidget(self.btn_main)
+        layout.addLayout(footer)
+
+        self.name_entry.textChanged.connect(self._schedule_search)
+        self.cell_entry.textChanged.connect(self._schedule_search)
+        self.name_entry.installEventFilter(self)
+        self.cell_entry.installEventFilter(self)
+        self.result_list.installEventFilter(self)
+        self.result_list.itemDoubleClicked.connect(lambda _item: self._open_selected())
+
+        self._update_match_button()
+        self.resize(480, 430)
+
+    # ── 显示与定位 ───────────────────────────────────────────────
+    def show_near_tray(self):
+        """在屏幕右下角（托盘上方）显示浮窗并聚焦搜索框。"""
+        self._position_near_tray()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        QTimer.singleShot(0, self._focus_name_entry)
+        has_keyword = bool(self.name_entry.text().strip() or self.cell_entry.text().strip())
+        if has_keyword:
+            self._timer.stop()
+            self._search()
+
+    def _position_near_tray(self):
+        screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
+        width = min(self.width(), max(320, geo.width() - 24))
+        height = min(self.height(), max(240, geo.height() - 24))
+        self.resize(width, height)
+        x = geo.right() - width - 12
+        y = geo.bottom() - height - 12
+        self.move(max(geo.left() + 8, x), max(geo.top() + 8, y))
+
+    def _focus_name_entry(self):
+        self.name_entry.setFocus(Qt.ActiveWindowFocusReason)
+        self.name_entry.selectAll()
+
+    def changeEvent(self, event):
+        if (event.type() == QEvent.WindowDeactivate and self.isVisible()):
+            self.hide()
+        super().changeEvent(event)
+
+    def hideEvent(self, event):
+        if self._worker is not None and self._worker.isRunning():
+            try:
+                self._worker.finished.disconnect(self._on_results)
+                self._worker.error.disconnect(self._on_error)
+            except Exception:
+                pass
+            self._worker.cancel()
+        self._timer.stop()
+        self._open_after_search = False
+        super().hideEvent(event)
+
+    # ── 键盘与事件 ───────────────────────────────────────────────
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.KeyPress:
+            key = event.key()
+            if key == Qt.Key_Escape:
+                self.hide()
+                return True
+            if obj in (self.name_entry, self.cell_entry):
+                if key in (Qt.Key_Return, Qt.Key_Enter):
+                    self._commit_and_open()
+                    return True
+                if obj is self.name_entry and key == Qt.Key_Down:
+                    if self.result_list.count():
+                        self.result_list.setFocus(Qt.OtherFocusReason)
+                        self.result_list.setCurrentRow(
+                            max(0, self.result_list.currentRow())
+                        )
+                    return True
+            if obj is self.result_list:
+                if key in (Qt.Key_Return, Qt.Key_Enter):
+                    self._open_selected()
+                    return True
+                if key == Qt.Key_Backspace:
+                    self._focus_name_entry_with_backspace()
+                    return True
+                if (event.text() and event.text().isprintable()
+                        and not (event.modifiers() & (
+                            Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))):
+                    self._focus_name_entry_with_text(event.text())
+                    return True
+        return super().eventFilter(obj, event)
+
+    def _focus_name_entry_with_text(self, text):
+        self.name_entry.setFocus(Qt.OtherFocusReason)
+        self.name_entry.setText(self.name_entry.text() + text)
+        self.name_entry.setCursorPosition(len(self.name_entry.text()))
+
+    def _focus_name_entry_with_backspace(self):
+        self.name_entry.setFocus(Qt.OtherFocusReason)
+        current = self.name_entry.text()
+        if current:
+            self.name_entry.setText(current[:-1])
+            self.name_entry.setCursorPosition(len(current) - 1)
+
+    # ── 匹配模式 ─────────────────────────────────────────────────
+    def _update_match_button(self):
+        label = dict(self._MATCH_MODES).get(self._match_mode, '模糊匹配')
+        self.match_btn.setText(label)
+
+    def _cycle_match_mode(self):
+        modes = [m for m, _ in self._MATCH_MODES]
+        try:
+            index = modes.index(self._match_mode)
+        except ValueError:
+            index = 0
+        self._match_mode = modes[(index + 1) % len(modes)]
+        self.settings.setValue('search/quick_match_mode', self._match_mode)
+        self._update_match_button()
+        self._schedule_search()
+
+    # ── 搜索 ─────────────────────────────────────────────────────
+    def _schedule_search(self):
+        self._open_after_search = False
+        self._timer.start(180)
+
+    def _commit_and_open(self):
+        if self._timer.isActive() or (
+                self._worker is not None and self._worker.isRunning()):
+            self._timer.stop()
+            self._open_after_search = True
+            self._search()
+        else:
+            self._open_selected()
+
+    def _search(self):
+        if self._worker is not None and self._worker.isRunning():
+            try:
+                self._worker.finished.disconnect(self._on_results)
+                self._worker.error.disconnect(self._on_error)
+            except Exception:
+                pass
+            self._worker.cancel()
+
+        name_keyword = self.name_entry.text().strip()
+        cell_keyword = self.cell_entry.text().strip()
+        if not name_keyword and not cell_keyword:
+            self._results = []
+            self._populate([])
+            self.status_label.setText('输入关键词开始搜索（支持多个名称）')
+            self._open_after_search = False
+            return
+
+        worker = SearchWorker(
+            self.searcher, self.index_manager,
+            name_keyword, cell_keyword, self._match_mode, 'filename_asc'
+        )
+        worker.finished.connect(self._on_results)
+        worker.error.connect(self._on_error)
+        self._worker = worker
+        worker.start()
+
+    def _on_results(self, results):
+        self._results = results
+        self._populate(results)
+        total = len(results)
+        if total == 0:
+            self.status_label.setText('没有匹配结果')
+        elif total > self._MAX_DISPLAY:
+            self.status_label.setText(
+                f'找到 {total} 个文件（显示前 {self._MAX_DISPLAY} 个）'
+            )
+        else:
+            self.status_label.setText(f'找到 {total} 个文件（可多选后批量打开）')
+        if self._open_after_search:
+            self._open_after_search = False
+            if results:
+                self._open_selected()
+
+    def _on_error(self, error_msg):
+        self.status_label.setText(f'搜索失败：{error_msg}')
+        self._open_after_search = False
+
+    def _populate(self, results):
+        self.result_list.clear()
+        for result in results[:self._MAX_DISPLAY]:
+            filepath = result.get('filepath', '')
+            filename = result.get('filename', os.path.basename(filepath))
+            sheets = result.get('sheet_names') or []
+            if sheets:
+                preview = '、'.join(sheets[:5])
+                if len(sheets) > 5:
+                    preview += f' 等 {len(sheets)} 个子表'
+                text = f'{filename}\n{preview}'
+                tooltip = f'{filepath}\n子表：{", ".join(sheets)}'
+            else:
+                text = filename
+                tooltip = filepath
+            item = QListWidgetItem(text)
+            item.setData(Qt.UserRole, filepath)
+            item.setData(Qt.UserRole + 1, sheets)
+            item.setToolTip(tooltip)
+            item.setSizeHint(QSize(0, 46))
+            self.result_list.addItem(item)
+        if self.result_list.count():
+            self.result_list.setCurrentRow(0)
+
+    # ── 结果操作 ─────────────────────────────────────────────────
+    def _selected_paths(self):
+        items = self.result_list.selectedItems()
+        if not items:
+            current = self.result_list.currentItem()
+            items = [current] if current is not None else []
+        paths = []
+        seen = set()
+        for item in items:
+            path = item.data(Qt.UserRole)
+            if path and path not in seen:
+                seen.add(path)
+                paths.append(path)
+        return paths
+
+    def _open_selected(self):
+        paths = self._selected_paths()
+        if not paths:
+            return
+        existing = [path for path in paths if os.path.exists(path)]
+        if not existing:
+            self.status_label.setText('文件不存在或已被移动')
+            return
+        opened = 0
+        for path in existing:
+            try:
+                open_file(path)
+                opened += 1
+            except Exception:
+                logging.exception('快速搜索打开文件失败: %s', path)
+        if opened:
+            self.hide()
+
+    def _open_in_main(self):
+        name_keyword = self.name_entry.text().strip()
+        cell_keyword = self.cell_entry.text().strip()
+        self.hide()
+        self.show_main_requested.emit(name_keyword, cell_keyword)
+
+
 class XlsxSearcherApp(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1283,6 +1667,7 @@ class XlsxSearcherApp(QMainWindow):
         self._pending_status_prefix = ''
         # 托盘常驻
         self.tray_icon = None
+        self._tray_search_popup = None
         self._really_quit = False
         self._tray_hint_shown = False
         self._close_to_tray = self.settings.value('ui/close_to_tray', True, type=bool)
@@ -1580,7 +1965,7 @@ class XlsxSearcherApp(QMainWindow):
         self.result_tree.setAlternatingRowColors(False)
         self.result_tree.setUniformRowHeights(True)
         self.result_tree.setIndentation(18)
-        self.result_tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.result_tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.result_tree.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.result_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.result_tree.setTextElideMode(Qt.ElideMiddle)
@@ -1924,9 +2309,11 @@ class XlsxSearcherApp(QMainWindow):
         parent = self if self.isVisible() else None
         _msgbox(
             parent, 'info', '关于 XlsxSearcher',
-            f'XlsxSearcher v{VERSION}\n'
-            'Excel 子表搜索工具\n\n'
-            '快速搜索 Excel 文件中的工作表名称和单元格内容。'
+            f'XlsxSearcher v{VERSION}（{EDITION}）\n'
+            'Excel 子表搜索工具 · 永久使用版\n'
+            '无使用期限限制，无需激活。\n\n'
+            '快速搜索 Excel 文件中的工作表名称和单元格内容。\n'
+            '关闭窗口后会常驻右下角系统托盘，单击托盘图标可打开快速搜索。'
         )
 
 
@@ -1936,9 +2323,18 @@ class XlsxSearcherApp(QMainWindow):
             return
 
         self.tray_icon = QSystemTrayIcon(QApplication.windowIcon(), self)
-        self.tray_icon.setToolTip("XlsxSearcher")
+        if sys.platform == 'win32':
+            self.tray_icon.setToolTip(
+                f"XlsxSearcher {VERSION}（{EDITION}）\n单击快速搜索 · 右键菜单"
+            )
+        else:
+            self.tray_icon.setToolTip(f"XlsxSearcher {VERSION}（{EDITION}）")
 
         menu = QMenu(self)
+        quick_action = QAction("快速搜索", self)
+        quick_action.triggered.connect(self._show_tray_search)
+        menu.addAction(quick_action)
+
         show_action = QAction("显示主窗口", self)
         show_action.triggered.connect(self._restore_from_tray)
         menu.addAction(show_action)
@@ -1950,7 +2346,7 @@ class XlsxSearcherApp(QMainWindow):
         menu.addAction(self._tray_toggle_action)
 
         menu.addSeparator()
-        about_action = QAction(f"关于 XlsxSearcher {VERSION}", self)
+        about_action = QAction(f"关于 XlsxSearcher {VERSION}（{EDITION}）", self)
         about_action.triggered.connect(self._show_about)
         menu.addAction(about_action)
 
@@ -1963,11 +2359,37 @@ class XlsxSearcherApp(QMainWindow):
         self.tray_icon.show()
 
     def _on_tray_activated(self, reason):
-        """托盘图标激活：双击（全平台）或单击（非 macOS）恢复主窗口。"""
+        """托盘图标激活：单击（非 macOS）打开右下角快速搜索，双击恢复主窗口。"""
         if reason == QSystemTrayIcon.DoubleClick:
+            if self._tray_search_popup is not None:
+                self._tray_search_popup.hide()
             self._restore_from_tray()
         elif reason == QSystemTrayIcon.Trigger and sys.platform != 'darwin':
-            self._restore_from_tray()
+            self._show_tray_search()
+
+    def _ensure_tray_search_popup(self):
+        if self._tray_search_popup is None:
+            popup = TraySearchPopup(self.searcher, self.index_manager, self.settings)
+            popup.show_main_requested.connect(self._on_quick_show_main)
+            self._tray_search_popup = popup
+        return self._tray_search_popup
+
+    def _show_tray_search(self):
+        """在右下角托盘位置显示/隐藏快速搜索浮窗。"""
+        popup = self._ensure_tray_search_popup()
+        if popup.isVisible():
+            popup.hide()
+        else:
+            popup.show_near_tray()
+
+    def _on_quick_show_main(self, name_keyword, cell_keyword):
+        """从快速搜索跳到主窗口并带入当前关键字。"""
+        self._restore_from_tray()
+        self.name_entry.setText(name_keyword)
+        self.cell_entry.setText(cell_keyword)
+        self.search_timer.stop()
+        self._do_search()
+        self.name_entry.setFocus(Qt.ShortcutFocusReason)
 
     def _on_tray_toggle(self, checked):
         """切换“关闭时最小化到托盘”开关并持久化。"""
@@ -1992,6 +2414,8 @@ class XlsxSearcherApp(QMainWindow):
             self.index_manager.close_thread_connection()
         except Exception:
             pass
+        if self._tray_search_popup is not None:
+            self._tray_search_popup.hide()
         if self.tray_icon is not None:
             self.tray_icon.hide()
         QApplication.instance().quit()
@@ -2766,12 +3190,15 @@ class XlsxSearcherApp(QMainWindow):
         item = self.result_tree.itemAt(pos)
         if item is None:
             return
-        self.result_tree.setCurrentItem(item)
+        if not item.isSelected():
+            self.result_tree.setCurrentItem(item)
         filepath = item.data(0, Qt.UserRole) or ''
         sheet_name = item.data(0, Qt.UserRole + 2) or ''
+        selected_count = len(self._get_selected_filepaths())
 
         menu = QMenu(self)
-        open_action = menu.addAction("打开文件")
+        open_label = f"打开所选 {selected_count} 个文件" if selected_count > 1 else "打开文件"
+        open_action = menu.addAction(open_label)
         locate_action = menu.addAction("在文件管理器中定位")
         menu.addSeparator()
         copy_path_action = menu.addAction("复制文件路径")
@@ -3100,12 +3527,25 @@ class XlsxSearcherApp(QMainWindow):
         for col, width in enumerate(widths):
             self.preview_table.setColumnWidth(col, width)
 
-    def _get_selected_filepath(self):
-        """获取选中的文件路径"""
+    def _get_selected_filepaths(self):
+        """获取所有选中项对应的文件路径（去重，保持选择顺序）。"""
         selected_items = self.result_tree.selectedItems()
-        if selected_items:
-            return selected_items[0].data(0, Qt.UserRole)
-        return None
+        if not selected_items:
+            current = self.result_tree.currentItem()
+            selected_items = [current] if current is not None else []
+        paths = []
+        seen = set()
+        for item in selected_items:
+            filepath = item.data(0, Qt.UserRole)
+            if filepath and filepath not in seen:
+                seen.add(filepath)
+                paths.append(filepath)
+        return paths
+
+    def _get_selected_filepath(self):
+        """获取选中的第一个文件路径"""
+        paths = self._get_selected_filepaths()
+        return paths[0] if paths else None
 
     def _on_sort_mode_changed(self):
         """切换排序模式"""
@@ -3177,15 +3617,22 @@ class XlsxSearcherApp(QMainWindow):
         self.status_bar.showMessage(summary)
 
     def _open_file(self):
-        """打开文件"""
-        filepath = self._get_selected_filepath()
-        if filepath and os.path.exists(filepath):
-            try:
-                open_file(filepath)
-            except Exception as e:
-                _msgbox(self, 'error', '错误', f'无法打开文件: {e}')
-        else:
+        """打开选中的文件（支持多选批量打开）"""
+        paths = self._get_selected_filepaths()
+        existing = [path for path in paths if os.path.exists(path)]
+        if not existing:
             _msgbox(self, 'warn', '警告', '文件不存在或已被移动')
+            return
+        opened = 0
+        try:
+            for filepath in existing:
+                open_file(filepath)
+                opened += 1
+        except Exception as e:
+            _msgbox(self, 'error', '错误', f'无法打开文件: {e}')
+            return
+        if opened > 1:
+            self.status_bar.showMessage(f'已打开 {opened} 个文件', 2500)
 
     def _locate_file(self):
         """在资源管理器中定位文件"""
@@ -3199,11 +3646,14 @@ class XlsxSearcherApp(QMainWindow):
             _msgbox(self, 'warn', '警告', '文件不存在或已被移动')
 
     def _copy_path(self):
-        """复制文件路径"""
-        filepath = self._get_selected_filepath()
-        if filepath:
-            if copy_to_clipboard(filepath):
-                self.status_bar.showMessage('路径已复制到剪贴板', 2500)
+        """复制文件路径（多选时每行一个路径）"""
+        paths = self._get_selected_filepaths()
+        if paths:
+            if copy_to_clipboard('\n'.join(paths)):
+                if len(paths) > 1:
+                    self.status_bar.showMessage(f'已复制 {len(paths)} 个文件路径', 2500)
+                else:
+                    self.status_bar.showMessage('路径已复制到剪贴板', 2500)
             else:
                 _msgbox(self, 'error', '错误', '复制失败')
         else:

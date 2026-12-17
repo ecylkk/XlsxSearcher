@@ -28,6 +28,9 @@ Excel 配置表搜索工具 — 面向游戏策划，快速定位 xlsx/xls 文�
 - 🛡️ **大文件保护**: 深度索引自动跳过 200MB 以上的文件，避免内存溢出
 - 💾 **偏好恢复**: 记住上次扫描目录、匹配模式、排序方式和视图模式
 - 🗜️ **预览折叠**: 支持 `Ctrl+`` 快捷键或按钮折叠/展开预览面板
+- 🖥️ **托盘快速搜索**: 关闭窗口常驻系统托盘，单击托盘图标（Windows/Linux）在屏幕右下角弹出快速搜索浮窗，支持多关键字与多选批量打开
+- 📂 **多文件批量操作**: 结果树支持 Ctrl/Shift 多选，可一次打开多个所选文件、批量复制路径
+- ♾️ **永久版**: 无使用期限限制，无需激活
 
 ## 环境要求
 
@@ -146,7 +149,7 @@ pyinstaller --onedir --windowed --name XlsxSearcher \
 # XlsxSearcher 应用配置
 app:
   name: XlsxSearcher
-  version: "1.5.2"          # 版本号，发布时修改此处
+  version: "1.5.3"          # 版本号，发布时修改此处
   icon: icons/app_icon.png   # 运行时窗口图标
   data_dir: ~/.local/XlsxSearcher  # 数据库和日志存放目录
 ```

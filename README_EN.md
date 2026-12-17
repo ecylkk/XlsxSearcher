@@ -28,6 +28,9 @@ Excel Config Table Search Tool — Quickly locate sheets and cell data in xlsx/x
 - 🛡️ **Large File Protection**: Deep indexing automatically skips files larger than 200MB to prevent out-of-memory errors
 - 💾 **Preference Persistence**: Remembers last scanned directory, match mode, sort order, and view mode
 - 🗜️ **Collapse Preview**: Use `Ctrl+`` shortcut or button to collapse/expand the preview panel
+- 🖥️ **Tray Quick Search**: Closing the window keeps the app in the system tray; click the tray icon (Windows/Linux) to open a bottom-right quick search popup with multi-keyword and multi-select batch open support
+- 📂 **Batch File Operations**: Result tree supports Ctrl/Shift multi-select to open several files at once and copy multiple paths
+- ♾️ **Permanent Edition**: No expiration date or activation required
 
 ## Requirements
 
@@ -146,7 +149,7 @@ Application config `app.yml` is located at the project root. You can customize v
 # XlsxSearcher application configuration
 app:
   name: XlsxSearcher
-  version: "1.5.2"          # App version, update here before release
+  version: "1.5.3"          # App version, update here before release
   icon: icons/app_icon.png   # Runtime window icon
   data_dir: ~/.local/XlsxSearcher  # Database and log directory
 ```
